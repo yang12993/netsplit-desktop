@@ -3,6 +3,8 @@ package winnet
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows/registry"
+
+	"netsplit/internal/config"
 )
 
 // AdbStatus describes the live status of ADB USB phone detection and port forwarding.
@@ -55,7 +59,7 @@ func searchPathListForAdb(pathList string) string {
 		if dir == "" {
 			continue
 		}
-		dir = os.ExpandEnv(dir)
+		dir = config.ExpandPath(dir)
 		cand := filepath.Join(dir, "adb.exe")
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return cand
@@ -68,7 +72,7 @@ func searchPathListForAdb(pathList string) string {
 // or common Android platform-tools installation directories.
 func ResolveAdbPath(configured string) string {
 	if c := strings.TrimSpace(configured); c != "" {
-		c = os.ExpandEnv(c)
+		c = config.ExpandPath(c)
 		if info, err := os.Stat(c); err == nil && !info.IsDir() {
 			return c
 		}
@@ -93,8 +97,8 @@ func ResolveAdbPath(configured string) string {
 	}
 
 	candidates := []string{
-		os.ExpandEnv(`%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`),
-		os.ExpandEnv(`%USERPROFILE%\scoop\shims\adb.exe`),
+		config.ExpandPath(`%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`),
+		config.ExpandPath(`%USERPROFILE%\scoop\shims\adb.exe`),
 		`C:\Scoop\shims\adb.exe`,
 		`C:\platform-tools\adb.exe`,
 		`D:\platform-tools\adb.exe`,
@@ -228,4 +232,34 @@ func EnsureAdbForward(configuredPath string, localPort, remotePort int, forceRec
 	st.Changed = true
 	st.Message = fmt.Sprintf("已自动转发 %s (tcp:%d → %d)", deviceID, localPort, remotePort)
 	return st
+}
+
+// ProbeClash checks that the local forwarded port reaches a working phone proxy.
+// The request is sent through Clash, so the phone fetches the probe URL.
+func ProbeClash(localPort int) error {
+	if localPort <= 0 || localPort > 65535 {
+		return fmt.Errorf("本地端口无效: %d", localPort)
+	}
+	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", localPort))
+	if err != nil {
+		return err
+	}
+	client := &http.Client{
+		Timeout: 4 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get("http://www.gstatic.com/generate_204")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
 }

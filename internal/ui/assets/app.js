@@ -4,6 +4,7 @@ const API_TOKEN = params.get("token") || "";
 let currentConfig = null;
 let currentAdapters = [];
 let logSeq = 0;
+let logRev = 0;
 let allLogs = [];
 let logFilter = "all";
 let currentExternalMode = "wifi_hotspot";
@@ -341,8 +342,13 @@ function renderAdbStatus(adbSt, egressCfg) {
     text.textContent = adbSt.message || `${adbSt.device_id} (tcp:${adbSt.local_port} → ${adbSt.remote_port})`;
   } else {
     badge.className = "badge badge-amber";
-    badge.textContent = adbSt.available ? "等待手机" : "未装 ADB";
-    text.textContent = adbSt.message || "未检测到已连接 USB 调试的手机";
+    const msg = adbSt.message || "";
+    if (msg.includes("Clash")) {
+      badge.textContent = "Clash 未响应";
+    } else {
+      badge.textContent = adbSt.available ? "等待手机" : "未装 ADB";
+    }
+    text.textContent = msg || "未检测到已连接 USB 调试的手机";
   }
 }
 
@@ -583,14 +589,20 @@ document.getElementById("btn-batch-submit").addEventListener("click", async () =
 async function pollLogs() {
   if (document.getElementById("chk-logs-pause").checked) return;
   try {
-    const r = await api(`/api/logs?since=${logSeq}`);
+    const r = await api(`/api/logs?since=${logSeq}&rev=${logRev}`);
     if (r.events && r.events.length > 0) {
-      allLogs = allLogs.concat(r.events);
+      for (const ev of r.events) {
+        const idx = allLogs.findIndex((item) => item.seq === ev.seq);
+        if (idx >= 0) allLogs[idx] = ev;
+        else allLogs.push(ev);
+      }
       if (allLogs.length > 400) allLogs = allLogs.slice(-400);
       logSeq = r.latest_seq;
+      if (r.latest_rev !== undefined) logRev = r.latest_rev;
       renderLogs();
     } else if (r.latest_seq !== undefined) {
       logSeq = r.latest_seq;
+      if (r.latest_rev !== undefined) logRev = r.latest_rev;
     }
     document.getElementById("nav-logs-count").textContent = allLogs.length;
   } catch (e) {
@@ -598,25 +610,37 @@ async function pollLogs() {
   }
 }
 
+function isCompanyFail(ev) {
+  if (ev.reason !== "default-company") return false;
+  if (ev.egress !== "company" && ev.egress !== "error") return false;
+  const result = ev.result || "";
+  if (result === "连接失败" || result === "连接被重置" || result === "超时") return true;
+  return (ev.status_code || 0) >= 400;
+}
+
 function renderLogs() {
   let cntHotspot = 0,
     cntCompany = 0,
-    cntBlocked = 0;
+    cntBlocked = 0,
+    cntCompanyFail = 0;
   for (const ev of allLogs) {
     if (ev.egress === "hotspot") cntHotspot++;
     else if (ev.egress === "company") cntCompany++;
     else if (ev.egress === "blocked" || ev.egress === "error") cntBlocked++;
+    if (isCompanyFail(ev)) cntCompanyFail++;
   }
   document.getElementById("log-cnt-all").textContent = allLogs.length;
   document.getElementById("log-cnt-hotspot").textContent = cntHotspot;
   document.getElementById("log-cnt-company").textContent = cntCompany;
   document.getElementById("log-cnt-blocked").textContent = cntBlocked;
+  document.getElementById("log-cnt-company-fail").textContent = cntCompanyFail;
 
   const q = document.getElementById("log-search").value.trim().toLowerCase();
   const filtered = allLogs.filter((ev) => {
     if (logFilter === "hotspot" && ev.egress !== "hotspot") return false;
     if (logFilter === "company" && ev.egress !== "company") return false;
     if (logFilter === "blocked" && ev.egress !== "blocked" && ev.egress !== "error") return false;
+    if (logFilter === "company-fail" && !isCompanyFail(ev)) return false;
     if (q) {
       const hay = `${ev.host} ${ev.reason} ${ev.target_ip} ${ev.adapter} ${ev.detail || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -646,6 +670,7 @@ function renderLogs() {
         <td><span class="badge badge-gray">${esc(ev.protocol)}</span></td>
         <td class="mono"><strong>${esc(ev.host)}</strong>:${ev.port}</td>
         <td><span class="badge ${cls}">${label}</span></td>
+        <td class="mono">${esc(ev.result || "连接中")}</td>
         <td class="mono">${esc(ev.reason)}</td>
         <td class="mono">${esc(ev.target_ip || ev.detail || ev.adapter)}</td>
         <td>${
@@ -657,7 +682,7 @@ function renderLogs() {
     })
     .join("");
   document.getElementById("logs-tbody").innerHTML =
-    rows || `<tr><td colspan="7" class="empty-cell">暂无匹配日志记录（仅通过 127.0.0.1:17890 且未被客户端 NO_PROXY 绕过的请求会显示在此）</td></tr>`;
+    rows || `<tr><td colspan="8" class="empty-cell">暂无匹配日志记录（仅通过 127.0.0.1:17890 且未被客户端 NO_PROXY 绕过的请求会显示在此）</td></tr>`;
 }
 
 window.quickAddHotspot = async function (host) {
@@ -685,6 +710,8 @@ document.getElementById("log-search").addEventListener("input", renderLogs);
 document.getElementById("btn-logs-clear").addEventListener("click", async () => {
   await api("/api/logs/clear", { method: "POST" });
   allLogs = [];
+  logSeq = 0;
+  logRev = 0;
   renderLogs();
 });
 

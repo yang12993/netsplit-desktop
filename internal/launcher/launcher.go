@@ -16,10 +16,10 @@ import (
 )
 
 var (
-	user32             = windows.NewLazySystemDLL("user32.dll")
-	procMessageBoxW    = user32.NewProc("MessageBoxW")
-	comdlg32           = windows.NewLazySystemDLL("comdlg32.dll")
-	procGetOpenFileW   = comdlg32.NewProc("GetOpenFileNameW")
+	user32           = windows.NewLazySystemDLL("user32.dll")
+	procMessageBoxW  = user32.NewProc("MessageBoxW")
+	comdlg32         = windows.NewLazySystemDLL("comdlg32.dll")
+	procGetOpenFileW = comdlg32.NewProc("GetOpenFileNameW")
 )
 
 const (
@@ -132,6 +132,32 @@ func BuildBypassLists(cfg config.Config) (string, string) {
 	return strings.Join(chromium, ";"), strings.Join(noProxy, ",")
 }
 
+// ProxyEnvScript returns PowerShell commands that point the current terminal at the split proxy.
+func ProxyEnvScript(cfg config.Config) string {
+	host := strings.TrimSpace(cfg.Proxy.Host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	port := cfg.Proxy.Port
+	if port <= 0 {
+		port = 17890
+	}
+	proxyURL := fmt.Sprintf("http://%s:%d", host, port)
+	socksURL := fmt.Sprintf("socks5h://%s:%d", host, port)
+	_, noProxy := BuildBypassLists(cfg)
+	lines := []string{
+		`$env:HTTP_PROXY = "` + proxyURL + `"`,
+		`$env:HTTPS_PROXY = "` + proxyURL + `"`,
+		`$env:ALL_PROXY = "` + socksURL + `"`,
+		`$env:http_proxy = $env:HTTP_PROXY`,
+		`$env:https_proxy = $env:HTTPS_PROXY`,
+		`$env:all_proxy = $env:ALL_PROXY`,
+		`$env:NO_PROXY = "` + noProxy + `"`,
+		`$env:no_proxy = $env:NO_PROXY`,
+	}
+	return strings.Join(lines, "\r\n")
+}
+
 func splitExtraArgs(raw string) []string {
 	var args []string
 	var cur strings.Builder
@@ -157,8 +183,20 @@ func splitExtraArgs(raw string) []string {
 	return args
 }
 
-func findUnproxiedAntigravity(proxyURL string) bool {
-	ps := `Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" | Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress`
+func singleInstanceApp(app config.CustomApp, exePath string) (label, image string, extras []string) {
+	base := strings.ToLower(filepath.Base(exePath))
+	switch {
+	case strings.EqualFold(app.ID, "antigravity") || base == "antigravity.exe":
+		return "Antigravity", "Antigravity.exe", []string{"language_server.exe"}
+	case strings.EqualFold(app.ID, "cursor") || base == "cursor.exe":
+		return "Cursor", "Cursor.exe", nil
+	default:
+		return "", "", nil
+	}
+}
+
+func findUnproxiedProcess(image, proxyURL string) bool {
+	ps := `Get-CimInstance Win32_Process -Filter "Name='` + image + `'" | Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress`
 	cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
 	cmd.SysProcAttr = &windows.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	out, err := cmd.Output()
@@ -195,7 +233,7 @@ func findUnproxiedAntigravity(proxyURL string) bool {
 }
 
 func LaunchApp(app config.CustomApp, cfg config.Config, interactive bool) error {
-	exePath := os.ExpandEnv(strings.TrimSpace(app.ExePath))
+	exePath := config.ExpandPath(app.ExePath)
 	if exePath == "" {
 		return fmt.Errorf("应用 %q 的程序路径为空", app.Name)
 	}
@@ -215,20 +253,38 @@ func LaunchApp(app config.CustomApp, cfg config.Config, interactive bool) error 
 	socksURL := fmt.Sprintf("socks5h://%s:%d", proxyHost, cfg.Proxy.Port)
 	bypassChromium, noProxy := BuildBypassLists(cfg)
 
-	isAgy := strings.EqualFold(filepath.Base(exePath), "antigravity.exe") || strings.EqualFold(app.ID, "antigravity")
-	if isAgy && findUnproxiedAntigravity(proxyURL) {
+	chromeDefaultProfile := (strings.EqualFold(app.ID, "chrome") || strings.EqualFold(filepath.Base(exePath), "chrome.exe")) && !app.IsolatedProfile
+	if chromeDefaultProfile && findUnproxiedProcess("chrome.exe", proxyURL) {
 		ans := ShowMessageBox(
 			app.Name,
-			"检测到当前已有【未走分流代理】的 Antigravity 正在运行。\n"+
-				"因为 Antigravity 是单实例进程，直接打开会复用旧进程导致代理不生效。\n\n"+
-				"点击【是】：立即关闭旧 Antigravity 并以分流模式重启；\n"+
+			"检测到当前已有【未走分流代理】的 Chrome 正在运行。\n"+
+				"关闭独立配置后，Chrome 会复用已打开的窗口，代理参数不会生效。\n\n"+
+				"点击【是】：关闭现有 Chrome，再用当前用户配置以分流模式打开；\n"+
 				"点击【否】：取消启动。",
 			mbYesNo|mbIconWarning,
 		)
 		if ans != idYes {
 			return nil
 		}
-		for _, img := range []string{"Antigravity.exe", "language_server.exe"} {
+		k := exec.Command("taskkill", "/IM", "chrome.exe", "/F")
+		k.SysProcAttr = &windows.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+		_ = k.Run()
+		time.Sleep(1200 * time.Millisecond)
+	}
+
+	if label, image, extras := singleInstanceApp(app, exePath); image != "" && findUnproxiedProcess(image, proxyURL) {
+		ans := ShowMessageBox(
+			app.Name,
+			"检测到当前已有【未走分流代理】的 "+label+" 正在运行。\n"+
+				"因为 "+label+" 是单实例进程，直接打开会复用旧进程导致代理不生效。\n\n"+
+				"点击【是】：立即关闭旧 "+label+" 并以分流模式重启；\n"+
+				"点击【否】：取消启动。",
+			mbYesNo|mbIconWarning,
+		)
+		if ans != idYes {
+			return nil
+		}
+		for _, img := range append([]string{image}, extras...) {
 			k := exec.Command("taskkill", "/IM", img, "/F")
 			k.SysProcAttr = &windows.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 			_ = k.Run()
@@ -264,6 +320,7 @@ func LaunchApp(app config.CustomApp, cfg config.Config, interactive bool) error 
 		args = append(args,
 			"--proxy-server="+proxyURL,
 			"--proxy-bypass-list="+bypassChromium,
+			"--disable-quic",
 		)
 	}
 	if strings.TrimSpace(app.ExtraArgs) != "" {
@@ -272,6 +329,12 @@ func LaunchApp(app config.CustomApp, cfg config.Config, interactive bool) error 
 
 	cmd := exec.Command(exePath, args...)
 	cmd.Dir = filepath.Dir(exePath)
+	if mode == "env" {
+		// NetSplit itself has no console. A new console keeps the proxy environment
+		// on the shell. wt.exe is only an alias and hands off to an existing
+		// Windows Terminal, which drops that environment.
+		cmd.SysProcAttr = &windows.SysProcAttr{CreationFlags: windows.CREATE_NEW_CONSOLE}
+	}
 	if mode == "env" || mode == "both" {
 		env := os.Environ()
 		env = setEnvKV(env, "HTTP_PROXY", proxyURL)

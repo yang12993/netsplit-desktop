@@ -426,7 +426,7 @@
         <header class="page-heading">
           <div class="page-heading-left">
             <h1>实时分流日志</h1>
-            <p class="subtitle">看到「默认走有线」的冷门外网域名，直接点右侧「+ 走热点」即可秒加白名单</p>
+            <p class="subtitle">公司网失败的外网域名，确认后点「+ 走热点」。HTTPS 只显示隧道结果，不显示页面状态码。</p>
           </div>
           <div class="header-actions">
             <label class="switch-item">
@@ -443,6 +443,7 @@
             <button class="filter-tab" data-filter="hotspot" type="button">走外网 <span class="count" id="log-cnt-hotspot">0</span></button>
             <button class="filter-tab" data-filter="company" type="button">走公司网 <span class="count" id="log-cnt-company">0</span></button>
             <button class="filter-tab" data-filter="blocked" type="button">拦截/异常 <span class="count" id="log-cnt-blocked">0</span></button>
+            <button class="filter-tab" data-filter="company-fail" type="button">公司网失败 <span class="count" id="log-cnt-company-fail">0</span></button>
           </div>
           <div class="toolbar-right">
             <div class="search-box log-search-box">
@@ -464,6 +465,7 @@
                   <th style="width:72px">协议</th>
                   <th>目标主机</th>
                   <th style="width:94px">出口</th>
+                  <th style="width:110px">结果</th>
                   <th style="width:165px">规则原因</th>
                   <th>目标地址 / 网卡</th>
                   <th style="width:110px">快捷操作</th>

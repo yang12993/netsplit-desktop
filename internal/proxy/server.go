@@ -26,26 +26,29 @@ import (
 var ErrCompanyNetworkUnavailable = errors.New("公司网络不可用（已严格隔离，禁止走外网/热点）")
 
 type RouteEvent struct {
-	Seq       uint64 `json:"seq"`
-	Timestamp string `json:"timestamp"`
-	Protocol  string `json:"protocol"` // "HTTP" | "HTTPS" | "SOCKS5"
-	Host      string `json:"host"`
-	Port      int    `json:"port"`
-	Egress    string `json:"egress"`   // "company" | "hotspot" | "blocked" | "error"
-	Adapter   string `json:"adapter"`
-	Reason    string `json:"reason"`
-	TargetIP  string `json:"target_ip"`
-	Detail    string `json:"detail,omitempty"`
+	Seq        uint64 `json:"seq"`
+	Timestamp  string `json:"timestamp"`
+	Protocol   string `json:"protocol"` // "HTTP" | "HTTPS" | "SOCKS5"
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	Egress     string `json:"egress"` // "company" | "hotspot" | "blocked" | "error"
+	Adapter    string `json:"adapter"`
+	Reason     string `json:"reason"`
+	TargetIP   string `json:"target_ip"`
+	Detail     string `json:"detail,omitempty"`
+	Result     string `json:"result,omitempty"`
+	StatusCode int    `json:"status_code,omitempty"`
+	Rev        uint64 `json:"rev,omitempty"`
 }
 
 type ProxyStats struct {
-	Running         bool   `json:"running"`
-	ListenAddr      string `json:"listen_addr"`
-	TotalHotspot    uint64 `json:"total_hotspot"`
-	TotalCompany    uint64 `json:"total_company"`
-	TotalBlocked    uint64 `json:"total_blocked"`
-	ActiveHotspot   int64  `json:"active_hotspot"`
-	ActiveCompany   int64  `json:"active_company"`
+	Running        bool              `json:"running"`
+	ListenAddr     string            `json:"listen_addr"`
+	TotalHotspot   uint64            `json:"total_hotspot"`
+	TotalCompany   uint64            `json:"total_company"`
+	TotalBlocked   uint64            `json:"total_blocked"`
+	ActiveHotspot  int64             `json:"active_hotspot"`
+	ActiveCompany  int64             `json:"active_company"`
 	ExternalMode   string            `json:"external_mode"`
 	CompanySource  string            `json:"company_source"`
 	ExternalSource string            `json:"external_source"`
@@ -57,6 +60,7 @@ type eventRing struct {
 	mu     sync.RWMutex
 	max    int
 	seq    uint64
+	rev    uint64
 	events []RouteEvent
 }
 
@@ -67,7 +71,9 @@ func newEventRing(max int) *eventRing {
 func (r *eventRing) push(ev RouteEvent) RouteEvent {
 	r.mu.Lock()
 	r.seq++
+	r.rev++
 	ev.Seq = r.seq
+	ev.Rev = r.rev
 	if len(r.events) >= r.max {
 		copy(r.events, r.events[1:])
 		r.events[len(r.events)-1] = ev
@@ -78,19 +84,34 @@ func (r *eventRing) push(ev RouteEvent) RouteEvent {
 	return ev
 }
 
-func (r *eventRing) since(seq uint64) ([]RouteEvent, uint64) {
+func (r *eventRing) since(seq, rev uint64) ([]RouteEvent, uint64, uint64) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if len(r.events) == 0 {
-		return []RouteEvent{}, r.seq
+		return []RouteEvent{}, r.seq, r.rev
 	}
 	out := make([]RouteEvent, 0, len(r.events))
 	for _, ev := range r.events {
-		if ev.Seq > seq {
+		if ev.Seq > seq || ev.Rev > rev {
 			out = append(out, ev)
 		}
 	}
-	return out, r.seq
+	return out, r.seq, r.rev
+}
+
+func (r *eventRing) updateResult(seq uint64, result string, statusCode int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.events {
+		if r.events[i].Seq != seq {
+			continue
+		}
+		r.rev++
+		r.events[i].Result = result
+		r.events[i].StatusCode = statusCode
+		r.events[i].Rev = r.rev
+		return
+	}
 }
 
 func (r *eventRing) clear() {
@@ -195,9 +216,9 @@ func (s *Server) logf(format string, args ...any) {
 	}
 }
 
-func (s *Server) recordEvent(ev RouteEvent) {
+func (s *Server) recordEvent(ev RouteEvent) uint64 {
 	ev.Timestamp = time.Now().Format("15:04:05")
-	s.ring.push(ev)
+	stored := s.ring.push(ev)
 	switch ev.Egress {
 	case "hotspot":
 		s.totalHotspot.Add(1)
@@ -210,10 +231,38 @@ func (s *Server) recordEvent(ev RouteEvent) {
 		s.logf("[%s:%s|%s] %s:%d -> %s %s",
 			strings.ToUpper(ev.Egress), ev.Adapter, ev.Reason, ev.Host, ev.Port, ev.TargetIP, ev.Detail)
 	}
+	return stored.Seq
 }
 
-func (s *Server) EventsSince(seq uint64) ([]RouteEvent, uint64) { return s.ring.since(seq) }
-func (s *Server) ClearEvents()                                   { s.ring.clear() }
+func (s *Server) EventsSince(seq, rev uint64) ([]RouteEvent, uint64, uint64) {
+	return s.ring.since(seq, rev)
+}
+
+func classifyConnError(err error) string {
+	if err == nil {
+		return "连接失败"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "i/o timeout"):
+		return "超时"
+	case strings.Contains(msg, "reset") || strings.Contains(msg, "forcibly closed") || strings.Contains(msg, "broken pipe"):
+		return "连接被重置"
+	default:
+		return "连接失败"
+	}
+}
+
+func relayResult(serverBytes int64, err error) string {
+	if err != nil && !errors.Is(err, io.EOF) {
+		return classifyConnError(err)
+	}
+	if serverBytes == 0 {
+		return "连接失败"
+	}
+	return "已连通"
+}
+func (s *Server) ClearEvents() { s.ring.clear() }
 
 func (s *Server) Start() error {
 	return s.StartOnAddr("")
@@ -505,20 +554,20 @@ func (s *Server) openRoutedConnection(
 	protocol string,
 	host string,
 	port int,
-) (net.Conn, string, error) {
+) (net.Conn, string, uint64, error) {
 	cfg := s.store.Get()
 	decision := s.router.Decide(host)
 
 	if decision.Egress == "loopback" {
 		d := &net.Dialer{Timeout: 8 * time.Second}
 		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
-		return conn, "loopback", err
+		return conn, "loopback", 0, err
 	}
 
 	if decision.Egress == "company" {
 		adapter, src, err := s.resolveCompanyAdapter(cfg)
 		if err != nil {
-			s.recordEvent(RouteEvent{
+			seq := s.recordEvent(RouteEvent{
 				Protocol: protocol,
 				Host:     host,
 				Port:     port,
@@ -526,12 +575,13 @@ func (s *Server) openRoutedConnection(
 				Adapter:  "none",
 				Reason:   decision.Reason,
 				Detail:   err.Error(),
+				Result:   "连接失败",
 			})
-			return nil, "blocked", fmt.Errorf("%w: %v", ErrCompanyNetworkUnavailable, err)
+			return nil, "blocked", seq, fmt.Errorf("%w: %v", ErrCompanyNetworkUnavailable, err)
 		}
 		ips, err := s.dns.Resolve(ctx, host, adapter, "company", true, false)
 		if err != nil {
-			s.recordEvent(RouteEvent{
+			seq := s.recordEvent(RouteEvent{
 				Protocol: protocol,
 				Host:     host,
 				Port:     port,
@@ -539,15 +589,16 @@ func (s *Server) openRoutedConnection(
 				Adapter:  adapter.Alias,
 				Reason:   decision.Reason,
 				Detail:   err.Error(),
+				Result:   classifyConnError(err),
 			})
-			return nil, "company", err
+			return nil, "company", seq, err
 		}
 		dialer := winnet.NewBoundTCPDialer(adapter, 10*time.Second)
 		var lastErr error
 		for _, ip := range ips {
 			c, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(ip, strconv.Itoa(port)))
 			if err == nil {
-				s.recordEvent(RouteEvent{
+				seq := s.recordEvent(RouteEvent{
 					Protocol: protocol,
 					Host:     host,
 					Port:     port,
@@ -555,13 +606,14 @@ func (s *Server) openRoutedConnection(
 					Adapter:  fmt.Sprintf("%s(%s)", adapter.Alias, src),
 					Reason:   decision.Reason,
 					TargetIP: ip,
+					Result:   "已连通",
 				})
-				return c, "company", nil
+				return c, "company", seq, nil
 			}
 			lastErr = err
 		}
 		s.dns.Evict("company", host)
-		s.recordEvent(RouteEvent{
+		seq := s.recordEvent(RouteEvent{
 			Protocol: protocol,
 			Host:     host,
 			Port:     port,
@@ -569,15 +621,16 @@ func (s *Server) openRoutedConnection(
 			Adapter:  adapter.Alias,
 			Reason:   decision.Reason,
 			Detail:   fmt.Sprint(lastErr),
+			Result:   classifyConnError(lastErr),
 		})
-		return nil, "company", fmt.Errorf("公司网建连失败 %s:%d: %w", host, port, lastErr)
+		return nil, "company", seq, fmt.Errorf("公司网建连失败 %s:%d: %w", host, port, lastErr)
 	}
 
 	// External VPN egress (3 modes: wifi_hotspot | usb_tether | upstream_proxy)
 	if cfg.Egress.ExternalMode == "upstream_proxy" {
 		c, label, err := s.dialViaUpstreamProxy(ctx, cfg.Egress.UpstreamProxyURL, host, port)
 		if err != nil {
-			s.recordEvent(RouteEvent{
+			seq := s.recordEvent(RouteEvent{
 				Protocol: protocol,
 				Host:     host,
 				Port:     port,
@@ -585,10 +638,11 @@ func (s *Server) openRoutedConnection(
 				Adapter:  "upstream",
 				Reason:   decision.Reason,
 				Detail:   err.Error(),
+				Result:   classifyConnError(err),
 			})
-			return nil, "hotspot", err
+			return nil, "hotspot", seq, err
 		}
-		s.recordEvent(RouteEvent{
+		seq := s.recordEvent(RouteEvent{
 			Protocol: protocol,
 			Host:     host,
 			Port:     port,
@@ -596,13 +650,14 @@ func (s *Server) openRoutedConnection(
 			Adapter:  label,
 			Reason:   decision.Reason,
 			TargetIP: label,
+			Result:   "已连通",
 		})
-		return c, "hotspot", nil
+		return c, "hotspot", seq, nil
 	}
 
 	adapter, src, err := s.resolveExternalAdapter(cfg)
 	if err != nil {
-		s.recordEvent(RouteEvent{
+		seq := s.recordEvent(RouteEvent{
 			Protocol: protocol,
 			Host:     host,
 			Port:     port,
@@ -610,13 +665,14 @@ func (s *Server) openRoutedConnection(
 			Adapter:  "external",
 			Reason:   decision.Reason,
 			Detail:   err.Error(),
+			Result:   classifyConnError(err),
 		})
-		return nil, "hotspot", err
+		return nil, "hotspot", seq, err
 	}
 
 	ips, err := s.dns.Resolve(ctx, host, adapter, "hotspot", false, true)
 	if err != nil {
-		s.recordEvent(RouteEvent{
+		seq := s.recordEvent(RouteEvent{
 			Protocol: protocol,
 			Host:     host,
 			Port:     port,
@@ -624,8 +680,9 @@ func (s *Server) openRoutedConnection(
 			Adapter:  adapter.Alias,
 			Reason:   decision.Reason,
 			Detail:   err.Error(),
+			Result:   classifyConnError(err),
 		})
-		return nil, "hotspot", err
+		return nil, "hotspot", seq, err
 	}
 
 	dialer := winnet.NewBoundTCPDialer(adapter, 12*time.Second)
@@ -636,7 +693,7 @@ func (s *Server) openRoutedConnection(
 		}
 		c, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(ip, strconv.Itoa(port)))
 		if err == nil {
-			s.recordEvent(RouteEvent{
+			seq := s.recordEvent(RouteEvent{
 				Protocol: protocol,
 				Host:     host,
 				Port:     port,
@@ -644,15 +701,16 @@ func (s *Server) openRoutedConnection(
 				Adapter:  fmt.Sprintf("%s(%s)", adapter.Alias, src),
 				Reason:   decision.Reason,
 				TargetIP: ip,
+				Result:   "已连通",
 			})
-			return c, "hotspot", nil
+			return c, "hotspot", seq, nil
 		}
 		lastErr = err
 		if idx == 0 {
 			s.dns.Evict("hotspot", host)
 		}
 	}
-	s.recordEvent(RouteEvent{
+	seq := s.recordEvent(RouteEvent{
 		Protocol: protocol,
 		Host:     host,
 		Port:     port,
@@ -660,8 +718,9 @@ func (s *Server) openRoutedConnection(
 		Adapter:  adapter.Alias,
 		Reason:   decision.Reason,
 		Detail:   fmt.Sprint(lastErr),
+		Result:   classifyConnError(lastErr),
 	})
-	return nil, "hotspot", fmt.Errorf("外网建连失败 %s:%d: %w", host, port, lastErr)
+	return nil, "hotspot", seq, fmt.Errorf("外网建连失败 %s:%d: %w", host, port, lastErr)
 }
 
 func (s *Server) registerTunnel(egress string, c1, c2 net.Conn) {
@@ -721,27 +780,42 @@ func (s *Server) evictTunnels(egress, reason string) {
 	}
 }
 
-func (s *Server) relay(egress string, client, remote net.Conn) {
+func (s *Server) relay(egress string, client, remote net.Conn) (int64, error) {
 	s.registerTunnel(egress, client, remote)
 	defer s.unregisterTunnel(egress, client, remote)
 	defer remote.Close()
 	defer client.Close()
 
 	done := make(chan struct{}, 2)
-	copySide := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
-		if tc, ok := dst.(*net.TCPConn); ok {
+	var serverBytes int64
+	var serverErr error
+	go func() {
+		_, _ = io.Copy(remote, client)
+		if tc, ok := remote.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		done <- struct{}{}
-	}
-	go copySide(remote, client)
-	go copySide(client, remote)
+	}()
+	go func() {
+		serverBytes, serverErr = io.Copy(client, remote)
+		if tc, ok := client.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
 	<-done
 	// Allow brief grace for reverse FIN before force closing
 	_ = client.SetDeadline(time.Now().Add(200 * time.Millisecond))
 	_ = remote.SetDeadline(time.Now().Add(200 * time.Millisecond))
 	<-done
+	return serverBytes, serverErr
+}
+
+func (s *Server) finishTunnel(seq uint64, egress string, client, remote net.Conn) {
+	n, err := s.relay(egress, client, remote)
+	if seq != 0 {
+		s.ring.updateResult(seq, relayResult(n, err), 0)
+	}
 }
 
 func (s *Server) handleClient(ctx context.Context, client net.Conn) {
@@ -822,7 +896,7 @@ func (s *Server) handleSOCKS5(ctx context.Context, client net.Conn, br *bufio.Re
 	}
 	port := int(binary.BigEndian.Uint16(pb))
 
-	remote, egress, err := s.openRoutedConnection(ctx, "SOCKS5", host, port)
+	remote, egress, seq, err := s.openRoutedConnection(ctx, "SOCKS5", host, port)
 	if err != nil {
 		rep := byte(0x05)
 		if errors.Is(err, ErrCompanyNetworkUnavailable) {
@@ -839,7 +913,7 @@ func (s *Server) handleSOCKS5(ctx context.Context, client net.Conn, br *bufio.Re
 		peeked, _ := br.Peek(br.Buffered())
 		client = &prefixedConn{Conn: client, prefix: peeked}
 	}
-	s.relay(egress, client, remote)
+	s.finishTunnel(seq, egress, client, remote)
 }
 
 func parseHostPort(authority string, defaultPort int) (string, int) {
@@ -863,7 +937,7 @@ func (s *Server) handleHTTP(ctx context.Context, client net.Conn, br *bufio.Read
 
 	if strings.EqualFold(req.Method, http.MethodConnect) {
 		host, port := parseHostPort(req.Host, 443)
-		remote, egress, err := s.openRoutedConnection(ctx, "HTTPS", host, port)
+		remote, egress, seq, err := s.openRoutedConnection(ctx, "HTTPS", host, port)
 		if err != nil {
 			status := "502 Bad Gateway"
 			if errors.Is(err, ErrCompanyNetworkUnavailable) {
@@ -882,7 +956,7 @@ func (s *Server) handleHTTP(ctx context.Context, client net.Conn, br *bufio.Read
 			peeked, _ := br.Peek(br.Buffered())
 			client = &prefixedConn{Conn: client, prefix: peeked}
 		}
-		s.relay(egress, client, remote)
+		s.finishTunnel(seq, egress, client, remote)
 		return
 	}
 
@@ -903,7 +977,7 @@ func (s *Server) handleHTTP(ctx context.Context, client net.Conn, br *bufio.Read
 		return
 	}
 
-	remote, egress, err := s.openRoutedConnection(ctx, "HTTP", host, port)
+	remote, egress, seq, err := s.openRoutedConnection(ctx, "HTTP", host, port)
 	if err != nil {
 		status := "502 Bad Gateway"
 		if errors.Is(err, ErrCompanyNetworkUnavailable) {
@@ -920,14 +994,29 @@ func (s *Server) handleHTTP(ctx context.Context, client net.Conn, br *bufio.Read
 	req.Header.Del("Proxy-Authorization")
 	req.Header.Set("Connection", "close")
 	if err := req.Write(remote); err != nil {
+		if seq != 0 {
+			s.ring.updateResult(seq, classifyConnError(err), 0)
+		}
 		remote.Close()
 		return
 	}
-	if br.Buffered() > 0 {
-		peeked, _ := br.Peek(br.Buffered())
-		client = &prefixedConn{Conn: client, prefix: peeked}
+	_ = remote.SetReadDeadline(time.Now().Add(20 * time.Second))
+	resp, readErr := http.ReadResponse(bufio.NewReader(remote), req)
+	_ = remote.SetReadDeadline(time.Time{})
+	if readErr != nil {
+		if seq != 0 {
+			s.ring.updateResult(seq, classifyConnError(readErr), 0)
+		}
+		remote.Close()
+		return
 	}
-	s.relay(egress, client, remote)
+	if seq != 0 {
+		s.ring.updateResult(seq, fmt.Sprintf("HTTP %d", resp.StatusCode), resp.StatusCode)
+	}
+	_ = resp.Write(client)
+	_ = resp.Body.Close()
+	remote.Close()
+	_ = egress
 }
 
 func (s *Server) watchInterfaces(ctx context.Context) {
@@ -1009,6 +1098,12 @@ func (s *Server) SyncAdbForward(force bool) winnet.AdbStatus {
 
 	cfg := s.store.Get()
 	st := winnet.EnsureAdbForward(cfg.Egress.AdbExePath, cfg.Egress.AdbLocalPort, cfg.Egress.AdbRemotePort, force)
+	if st.Forwarded {
+		if err := winnet.ProbeClash(st.LocalPort); err != nil {
+			st.Forwarded = false
+			st.Message = fmt.Sprintf("端口已转到手机，但 Clash 没有正常响应：%v。请确认手机 Clash 已打开并监听 %d。", err, st.RemotePort)
+		}
+	}
 
 	s.statusMu.Lock()
 	var prevMsg string
@@ -1063,6 +1158,10 @@ func (s *Server) updateStatusSnapshot(cfg config.Config, cAdp *winnet.AdapterInf
 	warn := ""
 	if cfg.Egress.ExternalMode == "usb_tether" {
 		warn = winnet.DetectMetricConflict(cAdp, eAdp)
+	} else if cfg.Egress.ExternalMode == "upstream_proxy" {
+		if usbUp, usbErr := winnet.FindUSBTetherAdapter(cfg.Egress.UsbAdapterAlias); usbErr == nil && usbUp != nil && usbUp.IsUp && usbUp.IPv4 != "" {
+			warn = fmt.Sprintf("手机 USB 网络共享「%s」正在使用。请关掉 USB 网络共享，只保留 USB 调试。否则未从本程序启动的软件会走手机，公司内网会断开。", usbUp.Alias)
+		}
 	}
 
 	s.statusMu.Lock()

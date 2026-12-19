@@ -1,6 +1,8 @@
 package winnet_test
 
 import (
+	"net"
+	"net/http"
 	"testing"
 
 	"netsplit/internal/winnet"
@@ -38,5 +40,37 @@ func TestHasAdbForward(t *testing.T) {
 	}
 	if !winnet.HasAdbForward(list, "", 1080, 1081) {
 		t.Fatal("expected wildcard device match for 1080->1081")
+	}
+}
+
+func TestProbeClash(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Host != "www.gstatic.com" {
+			http.Error(w, "unexpected probe", http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := winnet.ProbeClash(port); err != nil {
+		t.Fatalf("ProbeClash: %v", err)
+	}
+
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPort := closed.Addr().(*net.TCPAddr).Port
+	closed.Close()
+	if err := winnet.ProbeClash(deadPort); err == nil {
+		t.Fatal("expected probe failure when nothing listens")
 	}
 }

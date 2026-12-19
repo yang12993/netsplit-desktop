@@ -31,17 +31,17 @@ type DaemonInfo struct {
 }
 
 type Server struct {
-	store     *config.Store
-	proxySrv  *proxy.Server
-	token     string
-	exePath   string
-	listener  net.Listener
-	httpSrv   *http.Server
-	onShowUI  func()
-	onQuit    func()
-	onSyncUI  func()
-	wifiMu    sync.Mutex
-	wifiBusy  bool
+	store    *config.Store
+	proxySrv *proxy.Server
+	token    string
+	exePath  string
+	listener net.Listener
+	httpSrv  *http.Server
+	onShowUI func()
+	onQuit   func()
+	onSyncUI func()
+	wifiMu   sync.Mutex
+	wifiBusy bool
 }
 
 func generateToken() string {
@@ -437,11 +437,13 @@ func (s *Server) handleRouteTest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	sinceStr := r.URL.Query().Get("since")
 	since, _ := strconv.ParseUint(sinceStr, 10, 64)
-	events, latestSeq := s.proxySrv.EventsSince(since)
+	rev, _ := strconv.ParseUint(r.URL.Query().Get("rev"), 10, 64)
+	events, latestSeq, latestRev := s.proxySrv.EventsSince(since, rev)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"events":     events,
 		"latest_seq": latestSeq,
+		"latest_rev": latestRev,
 	})
 }
 
@@ -599,7 +601,7 @@ func (s *Server) handleAppsShortcut(w http.ResponseWriter, r *http.Request) {
 		return c
 	}, app.Name)
 	lnkPath := filepath.Join(desktop, safeName+".lnk")
-	iconPath := os.ExpandEnv(app.ExePath)
+	iconPath := config.ExpandPath(app.ExePath)
 	if _, err := os.Stat(iconPath); err != nil {
 		iconPath = s.exePath
 	}

@@ -22,3 +22,22 @@ func TestBuildBypassLists(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyEnvScriptUsesSplitProxy(t *testing.T) {
+	cfg := config.DefaultConfig()
+	script := launcher.ProxyEnvScript(cfg)
+	for _, want := range []string{
+		`$env:HTTP_PROXY = "http://127.0.0.1:17890"`,
+		`$env:HTTPS_PROXY = "http://127.0.0.1:17890"`,
+		`$env:ALL_PROXY = "socks5h://127.0.0.1:17890"`,
+		".corp.example.com",
+		".feishu.cn",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("script missing %q:\n%s", want, script)
+		}
+	}
+	if strings.Contains(script, "127.0.0.1:7890") {
+		t.Fatalf("script points at the phone port instead of the split proxy:\n%s", script)
+	}
+}

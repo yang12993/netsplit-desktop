@@ -13,40 +13,40 @@ import (
 )
 
 var (
-	user32                    = windows.NewLazySystemDLL("user32.dll")
-	gdi32                     = windows.NewLazySystemDLL("gdi32.dll")
-	shell32                   = windows.NewLazySystemDLL("shell32.dll")
-	kernel32                  = windows.NewLazySystemDLL("kernel32.dll")
-	procRegisterClassExW      = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
-	procDefWindowProcW        = user32.NewProc("DefWindowProcW")
-	procGetMessageW           = user32.NewProc("GetMessageW")
-	procTranslateMessage      = user32.NewProc("TranslateMessage")
-	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
-	procPostMessageW          = user32.NewProc("PostMessageW")
-	procPostQuitMessage       = user32.NewProc("PostQuitMessage")
-	procDestroyWindow         = user32.NewProc("DestroyWindow")
-	procGetCursorPos          = user32.NewProc("GetCursorPos")
-	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
-	procCreatePopupMenu       = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW           = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu        = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu           = user32.NewProc("DestroyMenu")
-	procCreateIconIndirect    = user32.NewProc("CreateIconIndirect")
-	procDestroyIcon           = user32.NewProc("DestroyIcon")
-	procRegisterWindowMsgW    = user32.NewProc("RegisterWindowMessageW")
-	procCreateDIBSection      = gdi32.NewProc("CreateDIBSection")
-	procCreateBitmap          = gdi32.NewProc("CreateBitmap")
-	procDeleteObject          = gdi32.NewProc("DeleteObject")
-	procShellNotifyIconW      = shell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW      = kernel32.NewProc("GetModuleHandleW")
+	user32                  = windows.NewLazySystemDLL("user32.dll")
+	gdi32                   = windows.NewLazySystemDLL("gdi32.dll")
+	shell32                 = windows.NewLazySystemDLL("shell32.dll")
+	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
+	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
+	procGetMessageW         = user32.NewProc("GetMessageW")
+	procTranslateMessage    = user32.NewProc("TranslateMessage")
+	procDispatchMessageW    = user32.NewProc("DispatchMessageW")
+	procPostMessageW        = user32.NewProc("PostMessageW")
+	procPostQuitMessage     = user32.NewProc("PostQuitMessage")
+	procDestroyWindow       = user32.NewProc("DestroyWindow")
+	procGetCursorPos        = user32.NewProc("GetCursorPos")
+	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW         = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu      = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu         = user32.NewProc("DestroyMenu")
+	procCreateIconIndirect  = user32.NewProc("CreateIconIndirect")
+	procDestroyIcon         = user32.NewProc("DestroyIcon")
+	procRegisterWindowMsgW  = user32.NewProc("RegisterWindowMessageW")
+	procCreateDIBSection    = gdi32.NewProc("CreateDIBSection")
+	procCreateBitmap        = gdi32.NewProc("CreateBitmap")
+	procDeleteObject        = gdi32.NewProc("DeleteObject")
+	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
 )
 
 const (
-	wmDestroy     = 0x0002
-	wmCommand     = 0x0111
-	wmNull        = 0x0000
-	wmUser        = 0x0400
+	wmDestroy      = 0x0002
+	wmCommand      = 0x0111
+	wmNull         = 0x0000
+	wmUser         = 0x0400
 	wmTrayCallback = wmUser + 101
 	wmUpdateState  = wmUser + 102
 
@@ -63,17 +63,18 @@ const (
 	nifTip        = 0x00000004
 	notifyIconV4  = 4
 
-	mfString    = 0x00000000
-	mfSeparator = 0x00000800
+	mfString       = 0x00000000
+	mfSeparator    = 0x00000800
 	tpmBottomAlign = 0x0020
 	tpmRightButton = 0x0002
 	tpmReturnCmd   = 0x0100
 
-	idOpenUI     = 1001
-	idToggleWifi = 1002
+	idOpenUI      = 1001
+	idToggleWifi  = 1002
 	idToggleProxy = 1003
-	idQuit       = 1099
-	idAppBase    = 2000
+	idQuit        = 1099
+	idCopyProxy   = 1004
+	idAppBase     = 2000
 )
 
 type State string
@@ -155,6 +156,7 @@ type Callbacks struct {
 	OnToggleWiFi  func()
 	OnToggleProxy func()
 	OnLaunchApp   func(appID string)
+	OnCopyProxy   func()
 	OnQuit        func()
 	GetSnapshot   func() (State, string, bool, []config.CustomApp)
 }
@@ -375,6 +377,8 @@ func (t *Tray) showContextMenu(hwnd uintptr) {
 		}
 	}
 	appendMenuSep(hMenu)
+	appendMenuString(hMenu, idCopyProxy, "复制代理命令")
+	appendMenuSep(hMenu)
 	appendMenuString(hMenu, idQuit, "退出 NetSplit")
 
 	var pt point
@@ -408,6 +412,10 @@ func (t *Tray) handleMenuCommand(id uint32) {
 	case idToggleProxy:
 		if t.cb.OnToggleProxy != nil {
 			go t.cb.OnToggleProxy()
+		}
+	case idCopyProxy:
+		if t.cb.OnCopyProxy != nil {
+			go t.cb.OnCopyProxy()
 		}
 	case idQuit:
 		if t.cb.OnQuit != nil {

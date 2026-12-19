@@ -189,6 +189,14 @@ func main() {
 		OnLaunchApp: func(appID string) {
 			launchByID(store, proxySrv, appID, syncTray)
 		},
+		OnCopyProxy: func() {
+			script := launcher.ProxyEnvScript(store.Get())
+			if err := tray.SetClipboardText(script); err != nil {
+				launcher.ShowMessageBox("复制失败", err.Error(), 0x10)
+				return
+			}
+			launcher.ShowMessageBox("已复制代理命令", "已复制到剪贴板。粘贴到当前 PowerShell 窗口后回车即可。\n这段命令只对这个窗口有效，代理地址是分流端口，不是手机 7890。", 0x40)
+		},
 		OnQuit: quitAll,
 		GetSnapshot: func() (tray.State, string, bool, []config.CustomApp) {
 			st := proxySrv.Stats()

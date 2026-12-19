@@ -74,6 +74,9 @@ func TestLiveDualEgressAndStrictIsolation(t *testing.T) {
 		t.Fatalf("LoadStore: %v", err)
 	}
 	cfg := origStore.Get()
+	if cfg.Egress.ExternalMode != "wifi_hotspot" {
+		t.Skip("live WLAN egress test only applies to wifi_hotspot mode")
+	}
 	cfg.Proxy.RequireHotspotSSID = false // allow live test on any active WLAN SSID
 
 	tmpCfgPath := filepath.Join(t.TempDir(), "config.json")
@@ -175,7 +178,7 @@ func TestLiveDualEgressAndStrictIsolation(t *testing.T) {
 	}
 
 	// Verify RingBuffer events were captured
-	events, seq := srv.EventsSince(0)
+	events, seq, _ := srv.EventsSince(0, 0)
 	if seq == 0 || len(events) < 2 {
 		t.Fatalf("expected captured RouteEvents, got seq=%d len=%d", seq, len(events))
 	}
